@@ -1,0 +1,152 @@
+name: Mod release (upstream + second-card frame generation)
+
+# Watches skuza-oss/vodka's releases. For each new one it moves this branch's
+# commits onto that release, builds the release package and installer
+# (scripts/build-release.ps1, as upstream does) and publishes them here under
+# the same tag, which the launcher's updater (updater.rs REPO) reads.
+#
+# This branch is: upstream release, then one "fork:" commit (the updater
+# reads this fork's releases; this workflow), then the mod's commits.
+# If the mod no longer applies or no longer builds, the release is published
+# with the "fork:" commit only (upstream's plain version, still updating from
+# this fork) and the run is marked failed so GitHub emails the owner; the mod
+# branch is left as it was, to be moved by hand and rebuilt (rebuild: true).
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (empty: the latest release)'
+        required: false
+      rebuild:
+        description: 'Build even if this fork already has that release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mod-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 345
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: skuza-oss/vodka
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the upstream release
+        id: up
+        run: |
+          $tag = '${{ inputs.tag }}'
+          if (-not $tag) { $tag = gh api "repos/$env:UPSTREAM/releases/latest" --jq .tag_name }
+          if (-not $tag) { throw 'No upstream release found.' }
+          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
+          $have = $LASTEXITCODE -eq 0
+          $skip = $have -and '${{ inputs.rebuild }}' -ne 'true'
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "skip=$($skip.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "Upstream release $tag; already published here: $have"
+          # `gh release view` failing (not published yet) is not this step failing.
+          exit 0
+
+      - name: Tools
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          rustup show
+          npm install --global pnpm@11.21.0
+          choco install nsis --no-progress -y
+          "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+      - name: Move onto the release, build (with the mod, else plain)
+        id: build
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/$env:UPSTREAM.git"
+          # Upstream's tags apart from this fork's own (the same names, other commits).
+          git fetch upstream '+refs/tags/*:refs/upstream-tags/*' --no-tags
+          $new = '${{ steps.up.outputs.tag }}'
+          $branch = '${{ github.ref_name }}'
+          $base = git for-each-ref --sort=-creatordate --format='%(refname:strip=2)' refs/upstream-tags |
+            Where-Object { git merge-base --is-ancestor "refs/upstream-tags/$_" HEAD; $LASTEXITCODE -eq 0 } |
+            Select-Object -First 1
+          if (-not $base) { throw 'The branch sits on no upstream tag.' }
+          $fork = git log --format=%H --grep='^fork: ' "refs/upstream-tags/$base..HEAD"
+          if (@($fork).Count -ne 1) { throw "Expected one 'fork:' commit after $base." }
+          Write-Host "The branch sits on $base; the release is $new."
+
+          # Throws on failure; its output goes to the log, not the pipeline.
+          function Build {
+            $global:LASTEXITCODE = 0
+            .\scripts\build-release.ps1 -TargetDir C:\vodka-target | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "build-release.ps1 exited with $LASTEXITCODE" }
+            if (-not (Test-Path dist\VODKA-Setup.exe)) { throw 'No installer was built.' }
+          }
+          $why = $null
+          if ($base -ne $new) {
+            git rebase --onto "refs/upstream-tags/$new" "refs/upstream-tags/$base"
+            if ($LASTEXITCODE -ne 0) { git rebase --abort; $why = "the mod does not apply cleanly on $new" }
+          }
+          if (-not $why) {
+            try { Build } catch { $why = "the mod does not build on $new ($_)" }
+          }
+          if (-not $why) {
+            if ($base -ne $new) {
+              git push --force-with-lease origin "HEAD:$branch"
+              if ($LASTEXITCODE -ne 0) { throw 'Could not push the moved branch.' }
+            }
+            "mod=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Warning "Plain $new instead: $why."
+            git reset --hard
+            git clean -fdx -e dist
+            git checkout --detach "refs/upstream-tags/$new"
+            git cherry-pick $fork
+            if ($LASTEXITCODE -ne 0) { throw "Even the fork's updater change does not apply on $new." }
+            Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
+            try { Build } catch { throw "Upstream's plain $new does not build here either: $_" }
+            "mod=false" >> $env:GITHUB_OUTPUT
+            "why=$why" >> $env:GITHUB_OUTPUT
+          }
+          "sha=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          exit 0
+
+      - name: Publish
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          $tag = '${{ steps.up.outputs.tag }}'
+          $up = "[$tag](https://github.com/$env:UPSTREAM/releases/tag/$tag)"
+          if ('${{ steps.build.outputs.mod }}' -eq 'true') {
+            $title = "$tag + second-card frame generation"
+            $notes = "Upstream $up with the second-card frame generation mod (Play page: Frame generation GPU, under FPS cap)."
+          } else {
+            $title = "$tag (plain: the mod is being updated)"
+            $notes = "Upstream $up without the mod: ${{ steps.build.outputs.why }}. Frame generation runs on the render card until a later release here brings the mod back."
+          }
+          $notes += "`n`nInstall with VODKA-Setup.exe or the zip, as upstream's. The launcher updates from this fork's releases."
+          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { gh release delete $tag -R $env:GITHUB_REPOSITORY --yes --cleanup-tag }
+          gh release create $tag dist\vodka-win64.zip dist\SHA256SUMS.txt dist\VODKA-Setup.exe `
+            -R $env:GITHUB_REPOSITORY --target '${{ steps.build.outputs.sha }}' --title $title --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing failed.' }
+          exit 0
+
+      - name: Say the mod needs updating
+        if: steps.up.outputs.skip != 'true' && steps.build.outputs.mod == 'false'
+        run: |
+          Write-Error "Published ${{ steps.up.outputs.tag }} WITHOUT the mod: ${{ steps.build.outputs.why }}. Move the mod onto it by hand, then run this workflow with rebuild: true."
+          exit 1
