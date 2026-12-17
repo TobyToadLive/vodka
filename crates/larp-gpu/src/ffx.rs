@@ -286,6 +286,11 @@ pub fn backend() -> Option<BackendDx12> {
     Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
 }
 
+/// A [`BackendDx12`] for another device of ours (`crate::xgpu`'s second card).
+pub fn backend_on(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> BackendDx12 {
+    BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }

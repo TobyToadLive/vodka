@@ -728,7 +728,7 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some() || crate::xgpu::on()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
                     Some(match xess {
                         Some(shown_each) => rate * f64::from(shown_each),
@@ -766,6 +766,12 @@ mod sampler {
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
+            }
+            if let Some(second) = crate::xgpu::overlay_line() {
+                rows.push(line("Frame gen", second, Tone::Value));
+            }
+            if let Some(delay) = crate::xgpu::overlay_delay() {
+                rows.push(line("2nd card", delay, Tone::Value));
             }
             let limiter = super::super::advisor::latest();
             if Size::of(self.toggles) == Size::Simple {

@@ -366,6 +366,12 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Whether the settings' frame generator is FSR (chosen, or as Auto
+/// resolves on this machine): what `crate::xgpu` runs on a second card.
+pub(crate) fn fsr_chosen() -> bool {
+    ASKED_GENERATOR.load(Relaxed) != 3 && chosen() == Generator::Fsr
+}
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     !crate::xefg::on() && {
@@ -705,8 +711,13 @@ fn wants_inputs() -> bool {
     generated_each() != 0 || shared_inputs()
 }
 
+/// Consumers other than the layer's own generation; the second card's
+/// (`crate::xgpu`) among them, so idle cleanup keeps its inputs.
 fn shared_inputs() -> bool {
-    crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    crate::xefg::presents()
+        || crate::framewarp::wants_inputs()
+        || crate::dlss::nr::epoch() != 0
+        || crate::xgpu::wants_inputs()
 }
 
 fn capture_epoch() -> Option<u64> {
@@ -1029,6 +1040,54 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         camera,
     })
 }
+
+/// The frames asked to be generated to each of the title's (0: off).
+pub(crate) fn asked_count() -> u32 {
+    ASKED.load(Relaxed)
+}
+
+/// A frame's inputs for the generation on a second card (`crate::xgpu`).
+pub(crate) struct CrossInputs {
+    pub depth: ID3D12Resource,
+    pub vectors: ID3D12Resource,
+    /// Held by the list that copies them until it has run.
+    pub hold: Box<dyn std::any::Any + Send>,
+    pub render: [u32; 2],
+    pub vectors_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub planes: [f32; 2],
+    pub fov: f32,
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+    /// The camera's right, up and forward axes and position.
+    pub axes: Option<[[f32; 3]; 4]>,
+}
+
+/// The inputs of the last frame submitted, taken, for `crate::xgpu`.
+pub(crate) fn take_for_cross() -> Option<CrossInputs> {
+    let i = take_submitted()?;
+    let axes = i.camera.as_ref().and_then(|c| View::of(c, &i)).map(|v| v.axes());
+    Some(CrossInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        hold: Box::new(i.copies.clone()),
+        render: i.render,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        axes,
+    })
+}
+
+/// The state our input copies rest in between lists, for `crate::xgpu`.
+pub(crate) const CROSS_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 /// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
 /// when frame generation is not consuming them.
@@ -2079,6 +2138,7 @@ pub(crate) fn present(
                     vectors: &inputs.copies.vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
+                    hudless: None,
                     size,
                     format,
                     render: inputs.render,

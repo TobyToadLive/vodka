@@ -244,6 +244,14 @@ function renderQuickGraphicsInner(): string {
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
       wantsXessFg ? runtimeNote('xess') : runtimeNote('dlss'))}
     ${row(t('FPS cap'), pins?.frame_rate ? pinned : '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+    ${state.definitions.has('frame_generation_gpu') ? row(t('Frame generation GPU'),
+      ['dlss', 'xess'].includes(gen) || !['default', 'off'].includes(settingValue('frame_warp'))
+        ? t('The second card runs FSR only. With DLSS, XeSS or frame warp chosen, the render card generates instead.')
+        : t('Second card: a second graphics card with the monitor on it generates the frames (FSR 2x). Takes effect on the next launch.'),
+      renderSegmentedHtml('setting', 'frame_generation_gpu', settingValue('frame_generation_gpu'), [
+        { value: 'off', label: 'Render card', matches: ['default', 'off'] },
+        { value: 'auto', label: 'Second card' },
+      ])) : ''}
   </div>`
 }
 

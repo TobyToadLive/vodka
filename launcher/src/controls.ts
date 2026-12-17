@@ -526,6 +526,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'frame_generation_gpu',
   'useMfgUnlocker',
   'reflex',
   'frame_warp',

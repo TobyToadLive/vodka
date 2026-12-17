@@ -60,6 +60,8 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Which card presents FSR frame generation: 0 off, 1 auto.
+    FrameGenerationGpu,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -129,6 +131,7 @@ impl Target {
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationGpu => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -164,6 +167,7 @@ impl Target {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationGpu
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -693,6 +697,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_generation_gpu",
+        page: Page::Picture,
+        label: "Frame generation card",
+        about: "Presents FSR frame generation on a distinct second graphics card, while the render card keeps all scene resources. Needs a monitor on the secondary card. FSR 2x first.",
+        target: Target::FrameGenerationGpu,
+        choices: &[c("off", 0.0), c("auto", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_GENERATION_GPU"),
     },
     Setting {
         key: "reflex",

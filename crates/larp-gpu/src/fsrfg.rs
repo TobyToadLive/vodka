@@ -300,6 +300,9 @@ pub(crate) struct Frame<'a> {
     /// texture, in the state of unordered access. Each is left as it was.
     pub picture: &'a ID3D12Resource,
     pub output: &'a ID3D12Resource,
+    /// The picture without the title's interface (same state as `picture`),
+    /// when the interface was laid over `picture`.
+    pub hudless: Option<&'a ID3D12Resource>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -323,6 +326,17 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+        Context::make_on(None, size, format, render, flags)
+    }
+
+    /// As [`Context::make`], on `device` (`None`: the host device).
+    pub(crate) fn make_on(
+        device: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device>,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+    ) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
@@ -330,7 +344,10 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
+        let mut backend = match device {
+            Some(device) => ffx::backend_on(device),
+            None => ffx::backend().ok_or("no host device")?,
+        };
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {
@@ -387,7 +404,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: Resource::NONE,
+            hudless: f.hudless.map_or(Resource::NONE, |h| ffx::resource(h, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,

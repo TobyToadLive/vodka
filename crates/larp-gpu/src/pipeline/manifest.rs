@@ -63,6 +63,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    // Which card generates and presents (`crate::xgpu`): presentation only.
+    "LARP_FRAME_GENERATION_GPU",
     "LARP_LOADED_DETILE",
     "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
@@ -791,8 +793,22 @@ fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> 
     larp_shader::emit::settings_hash(settings)
 }
 
+/// The executable the pipeline cache is keyed on: this one, or the one
+/// `VODKA_MANIFEST_EXE` names (a stock build whose shader translation a
+/// locally patched build shares, so the patched build reuses its cache).
 fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+    let stock = std::env::var_os("VODKA_MANIFEST_EXE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file());
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| match &stock {
+        Some(p) => tracing::info!(exe = %p.display(), "pipeline cache: keyed on the stock executable (VODKA_MANIFEST_EXE)"),
+        None => tracing::info!("pipeline cache: keyed on this executable"),
+    });
+    let file = File::open(match stock {
+        Some(p) => p,
+        None => std::env::current_exe()?,
+    })?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
     Ok(*hash.finalize().as_bytes())

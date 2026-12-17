@@ -2374,6 +2374,35 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
     if adapters.is_empty() {
         adapters = enumerate(false);
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
+    } else {
+        // One card can be listed more than once (other adapter entries of
+        // it that virtual display drivers make, under other LUIDs); NVIDIA's
+        // NGX refuses those (0xbad00001: no DLSS, no FidelityFX context).
+        // Of a card's entries take the one listed first in display order.
+        let plain = enumerate(false);
+        let card = |d: &DXGI_ADAPTER_DESC1| (d.VendorId, d.DeviceId, d.SubSysId, d.Revision);
+        let luid = |d: &DXGI_ADAPTER_DESC1| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart);
+        let mut seen = Vec::new();
+        adapters = adapters
+            .into_iter()
+            .filter_map(|(adapter, desc)| {
+                if seen.contains(&card(&desc)) {
+                    return None;
+                }
+                seen.push(card(&desc));
+                match plain.iter().find(|(_, d)| card(d) == card(&desc)) {
+                    Some((first, d)) if luid(d) != luid(&desc) => {
+                        tracing::info!(
+                            listed = %adapter_luid(&desc),
+                            taken = %adapter_luid(d),
+                            "host device: the card is listed more than once; its first entry in display order is taken"
+                        );
+                        Some((first.clone(), *d))
+                    }
+                    _ => Some((adapter, desc)),
+                }
+            })
+            .collect();
     }
 
     let mut last_error = None;
@@ -2721,6 +2750,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
+        crate::xgpu::note_render_card(&name.replace(char::is_control, " "));
         tracing::info!(
             name = %name.replace(char::is_control, " "),
             luid = %adapter_luid(&desc),
@@ -17117,6 +17147,22 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// The present's side of frame generation on a second card (`crate::xgpu`).
+struct Cross {
+    link: crate::xgpu::Link,
+    hwnd: HWND,
+    meter: Meter,
+    /// The scene with the interface over it.
+    composed: Option<ID3D12Resource>,
+    lists: Vec<(HostList, u64)>,
+    copy: Option<HostList>,
+}
+
+// SAFETY: used under [`CROSS`]'s lock from the present.
+unsafe impl Send for Cross {}
+
+static CROSS: Mutex<Option<Cross>> = Mutex::new(None);
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -17842,6 +17888,10 @@ impl Host {
                 );
             }
         }
+        // Frame generation on a second card (`crate::xgpu`), when asked and found.
+        if let Some(done) = self.present_cross(shown, &over, size, format, frame) {
+            return done;
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
@@ -18106,6 +18156,258 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// [`Host::present`] with frame generation on a second card
+    /// (`crate::xgpu`): `None` when the second card is not used and the
+    /// caller presents as ever.
+    fn present_cross(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        frame: u64,
+    ) -> Option<Option<bool>> {
+        let mut cross = CROSS.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::xgpu::wanted_now() {
+            // Given up or turned off: the link lets go of the window first.
+            if cross.take().is_some() {
+                tracing::info!("second-card frame generation: stopped; the render card presents");
+            }
+            return None;
+        }
+        if WINDOW_LOST.load(Ordering::Acquire) {
+            return Some(None);
+        }
+        if cross.is_none() {
+            if self.presenter.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                crate::xgpu::give_up("the render card already presents to the window (takes effect on restart)".into());
+                return None;
+            }
+            let hwnd = match title_window() {
+                Some(hwnd) => hwnd,
+                None => match window(size[0], size[1]) {
+                    Ok(hwnd) => hwnd,
+                    Err(e) => {
+                        crate::xgpu::give_up(format!("no window ({e})"));
+                        return None;
+                    }
+                },
+            };
+            let (luid, name) = crate::xgpu::luid_and_name(self.adapter.as_ref());
+            match crate::xgpu::Link::start(&self.device, luid, &name, hwnd) {
+                Ok(link) => {
+                    SWAPCHAIN_SIZE.store((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::Release);
+                    SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+                    let asked = DISPLAY_ASKED.load(Ordering::Acquire);
+                    let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
+                    if startup_borderless(asked, env_mode.as_deref()) {
+                        // SAFETY: posts to the title's window.
+                        let _ = unsafe {
+                            PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(usize::from(ASKED_BORDERLESS)), LPARAM(0))
+                        };
+                    }
+                    *cross = Some(Cross { link, hwnd, meter: Meter::new(), composed: None, lists: Vec::new(), copy: None });
+                }
+                Err(why) => {
+                    crate::xgpu::give_up(why);
+                    return None;
+                }
+            }
+        }
+        let c = cross.as_mut()?;
+        // SAFETY: Win32 IsWindow accepts any HWND value.
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(c.hwnd)).as_bool() } {
+            let hwnd = c.hwnd;
+            *cross = None;
+            finish_window_loss(cross, &WINDOW_LOST, || window_gone(hwnd));
+            return Some(None);
+        }
+        let was = SWAPCHAIN_SIZE.swap((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::AcqRel);
+        let (was_w, was_h) = (was >> 32, was & 0xFFFF_FFFF);
+        if was != 0 && u64::from(size[0]) * was_h != u64::from(size[1]) * was_w {
+            post_refit(c.hwnd);
+        }
+        match self.record_cross(c, shown, over, size, format, frame) {
+            Ok(()) => {
+                c.meter.frame(c.hwnd);
+                Some(Some(false))
+            }
+            Err(why) => {
+                crate::xgpu::give_up(why);
+                // The link ends its thread and lets go of the window.
+                *cross = None;
+                None
+            }
+        }
+    }
+
+    fn record_cross(
+        &self,
+        c: &mut Cross,
+        shown: &crate::resource::HostTexture,
+        over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        _frame: u64,
+    ) -> Result<(), String> {
+        let inputs = crate::dlssfg::take_for_cross();
+        let overlay_shown = crate::overlay::shown();
+        let ui = !over.is_empty() || overlay_shown;
+        // SAFETY: a live resource.
+        let scene_desc = unsafe { shown.texture.GetDesc() };
+        if ui {
+            let fits = c.composed.as_ref().is_some_and(|t| {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                (d.Width as u32, d.Height, d.Format) == (size[0], size[1], format)
+            });
+            if !fits {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: plain creation.
+                unsafe {
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        None,
+                        &mut made,
+                    )
+                }
+                .map_err(|e| format!("no picture for the interface ({e})"))?;
+                if let Some(old) = c.composed.replace(made.ok_or("no picture")?) {
+                    retire(old);
+                }
+            }
+        }
+        let descs = inputs.as_ref().map(|i| {
+            // SAFETY: live resources.
+            unsafe { (i.depth.GetDesc(), i.vectors.GetDesc()) }
+        });
+        let sending = c.link.begin(&self.device, size, format, &scene_desc, descs.as_ref().map(|(d, v)| (d, v)))?;
+        let finished = FINISHED.load(Ordering::Acquire);
+        let index = if late() {
+            match c.lists.iter().position(|(_, flown)| *flown <= finished) {
+                Some(i) => Some(i),
+                None => {
+                    let list = self.new_list().map_err(|e| format!("no list ({e})"))?;
+                    list.close();
+                    c.lists.push((list, 0));
+                    Some(c.lists.len() - 1)
+                }
+            }
+        } else {
+            if c.copy.is_none() {
+                let list = self.new_list().map_err(|e| format!("no list ({e})"))?;
+                list.close();
+                c.copy = Some(list);
+            }
+            None
+        };
+        let copy = match index {
+            Some(i) => &c.lists[i].0,
+            None => c.copy.as_ref().ok_or("no list")?,
+        };
+        copy.reset();
+        copy.note_gpu_work();
+        let list = &copy.list;
+        crate::cardzones::layer(list, false, "layer: the present's copy to the second card");
+        let mut overlay = None;
+        let mut has_inputs = false;
+        // SAFETY: an open list of ours; the title's pictures bracketed to a
+        // copy's or a shader's read; our picture rests in COPY_SOURCE.
+        unsafe {
+            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            for plane in over {
+                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                read.extend(there);
+                unread.extend(from);
+            }
+            crate::barriers::record_textures(list, &read);
+            if ui {
+                let composed = c.composed.as_ref().ok_or("no picture")?;
+                list.ResourceBarrier(&[transition(composed, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(composed, &shown.texture);
+                let mut state = D3D12_RESOURCE_STATE_COPY_DEST;
+                if !over.is_empty() {
+                    list.ResourceBarrier(&[transition(composed, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    for plane in over {
+                        crate::planes::record(self, list, composed, size, format, &plane.0.texture, plane.1, true);
+                    }
+                }
+                if overlay_shown {
+                    if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        list.ResourceBarrier(&[transition(composed, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    }
+                    overlay = crate::overlay::record(self, list, composed, format, size[0], size[1]);
+                }
+                list.ResourceBarrier(&[transition(composed, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::xgpu::to_buffer(list, sending.buffer(), sending.picture(), None, composed);
+                crate::xgpu::to_buffer(list, sending.buffer(), sending.hudless(), None, &shown.texture);
+            } else {
+                crate::xgpu::to_buffer(list, sending.buffer(), sending.picture(), Some(scene_desc.Format), &shown.texture);
+            }
+            if let (Some(i), Some(dfp), Some(vfp)) = (inputs.as_ref(), sending.depth(), sending.vectors()) {
+                let rest = crate::dlssfg::CROSS_INPUT_STATE;
+                list.ResourceBarrier(&[
+                    transition(&i.depth, rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&i.vectors, rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                crate::xgpu::to_buffer(list, sending.buffer(), dfp, None, &i.depth);
+                crate::xgpu::to_buffer(list, sending.buffer(), vfp, None, &i.vectors);
+                list.ResourceBarrier(&[
+                    transition(&i.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, rest),
+                    transition(&i.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, rest),
+                ]);
+                has_inputs = true;
+            }
+            crate::barriers::record_textures(list, &unread);
+        }
+        crate::cardzones::layer_close(list);
+        let params = inputs.map(|i| {
+            let p = crate::xgpu::Params {
+                render: i.render,
+                vectors_scale: i.vectors_scale,
+                jitter: i.jitter,
+                reset: i.reset,
+                planes: i.planes,
+                fov: i.fov,
+                depth_inverted: i.depth_inverted,
+                vectors_jittered: i.vectors_jittered,
+                vectors_at_output: i.vectors_at_output,
+                axes: i.axes,
+            };
+            copy.hold(i.hold);
+            p
+        });
+        copy.close();
+        match index {
+            Some(i) => {
+                let flown = self.execute_own(&c.lists[i].0);
+                c.lists[i].1 = flown;
+            }
+            None => self.execute(&[c.copy.as_ref().ok_or("no list")?]),
+        }
+        if let Some(panel) = overlay {
+            retire(panel);
+        }
+        c.link.send(&self.queues[crate::queues::GRAPHICS], sending, params.filter(|_| has_inputs), ui)
     }
 
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).
